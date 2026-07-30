@@ -1,0 +1,68 @@
+# The reusable workflow customers' Connect stubs call.
+#
+# THIS FILE IS PUBLISHED. Customers reference it by full commit SHA from a stub we open as a pull
+# request into their repository, which means it runs inside their CI with their OIDC token. Two
+# consequences that govern everything below:
+#
+#  1. It is part of their supply chain. Every change ships to every customer that repins, so it
+#     stays small, boring, and dependency-free. No third-party actions — a compromised action here
+#     would run in every customer's pipeline (CVE-2025-30066 is exactly that, via a moved tag).
+#  2. It proves the connection and nothing else. It does not pull values, write files, or export
+#     anything to later steps. Delivering secrets to a build is a separate job for a later
+#     workflow; conflating them would make this file need changing every time a build does.
+#
+# It deliberately reads NO repository secrets. The whole point of Connect is that there is nothing
+# to store — the identity is proved per run by an OIDC token the runner mints on demand.
+name: penv-cloud connect
+
+on:
+  workflow_call:
+    inputs:
+      audience:
+        description: The penv-cloud workspace id. Also the OIDC audience.
+        required: true
+        type: string
+      api-origin:
+        description: The penv-cloud API origin.
+        required: false
+        default: https://penv.cloud
+        type: string
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    # `id-token: write` must ALSO be granted by the caller. For a reusable workflow outside the
+    # caller's own organisation it does not inherit, and without it the runner mints no token at
+    # all — a failure that reads like a penv-cloud bug rather than a missing permission.
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Prove this pipeline can authenticate
+        env:
+          AUDIENCE: ${{ inputs.audience }}
+          API_ORIGIN: ${{ inputs.api-origin }}
+        run: |
+          set -euo pipefail
+
+          # The token lives in one shell in one step. Never a step output, never $GITHUB_ENV:
+          # either would put it in a file on the runner, readable by every later step and printed
+          # in full whenever debug logging is on.
+          TOKEN=$(curl -sS --fail-with-body \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" | jq -r .value)
+
+          # Mask it before it can reach a log through any later command's error output.
+          echo "::add-mask::$TOKEN"
+
+          CREDENTIAL=$(curl -sS --fail-with-body "$API_ORIGIN/api/v1/auth/oidc" \
+            -H 'content-type: application/json' \
+            -d "{\"token\":\"$TOKEN\"}" | jq -r .credential)
+          echo "::add-mask::$CREDENTIAL"
+
+          # Listing returns names only — never a value — so proving access reveals nothing.
+          COUNT=$(curl -sS --fail-with-body "$API_ORIGIN/api/v1/secrets" \
+            -H "Authorization: Bearer $CREDENTIAL" | jq '.parameters | length')
+
+          echo "Connected. This pipeline can reach $COUNT secret(s)."
+          echo "Nothing was written to the workspace and no value was read."
